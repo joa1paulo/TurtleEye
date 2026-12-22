@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/joa1paulo/TurtleEye/security/advisories/new
+    about: Please report security vulnerabilities in TurtleEye privately instead of opening a public issue.
