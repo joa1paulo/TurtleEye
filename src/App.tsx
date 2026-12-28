@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { Header } from './components/Header';
 import { HeroSearch } from './components/HeroSearch';
-import { ScanProgress } from './components/ScanProgress';
+import { ScanProgress, INITIAL_SCAN_STEPS } from './components/ScanProgress';
 import { ResultsReport } from './components/ResultsReport';
 import { ValueSection } from './components/ValueSection';
 import { ScanModulesSummary } from './components/ScanModulesSummary';
 import { DisclaimerModal } from './components/DisclaimerModal';
-import { ScanResult } from './types';
+import { ScanResult, ScanProgressStep } from './types';
 import { SAMPLE_SCAN_RESULT } from './data/sampleScan';
 
 export default function App() {
@@ -15,14 +15,19 @@ export default function App() {
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [isDisclaimerOpen, setIsDisclaimerOpen] = useState<boolean>(false);
+  const [cooldownSeconds, setCooldownSeconds] = useState<number>(0);
+  const [scanSteps, setScanSteps] = useState<ScanProgressStep[]>(INITIAL_SCAN_STEPS);
+  const [scanProgressPercent, setScanProgressPercent] = useState<number>(0);
 
   const handleStartScan = async (urlToScan: string) => {
     setScanError(null);
     setTargetUrl(urlToScan);
+    setScanSteps(INITIAL_SCAN_STEPS.map((step) => ({ ...step })));
+    setScanProgressPercent(5);
     setViewState('scanning');
 
     try {
-      const response = await fetch('/api/scan', {
+      const response = await fetch('/api/scan/stream', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -30,15 +35,86 @@ export default function App() {
         body: JSON.stringify({ url: urlToScan })
       });
 
-      const data = await response.json();
-
       if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 429 && data.retryAfter) {
+          setCooldownSeconds(data.retryAfter);
+        }
         setScanError(data.error || 'Falha ao realizar a varredura do site.');
         setViewState('idle');
         return;
       }
 
-      setScanResult(data);
+      if (!response.body) {
+        setScanError('Seu navegador não suporta streaming de progresso.');
+        setViewState('idle');
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let receivedResult: ScanResult | null = null;
+      let streamError: string | null = null;
+
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+
+        let event: any;
+        try {
+          event = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+
+        if (event.type === 'progress') {
+          setScanProgressPercent(typeof event.progress === 'number' ? event.progress : 0);
+          setScanSteps((prev) =>
+            prev.map((step) =>
+              step.id === event.stepId
+                ? { ...step, status: event.status, message: event.message }
+                : step
+            )
+          );
+        } else if (event.type === 'result') {
+          receivedResult = event.data as ScanResult;
+        } else if (event.type === 'error') {
+          streamError = event.error || 'Falha ao realizar a varredura do site.';
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+
+      if (streamError) {
+        setScanError(streamError);
+        setViewState('idle');
+        return;
+      }
+
+      if (!receivedResult) {
+        setScanError('Conexão encerrada antes da conclusão do relatório.');
+        setViewState('idle');
+        return;
+      }
+
+      setCooldownSeconds(0);
+      setScanResult(receivedResult);
       setViewState('results');
     } catch (err: any) {
       console.error('Scan error:', err);
@@ -76,6 +152,7 @@ export default function App() {
               onLoadDemo={handleLoadDemo}
               isScanning={false}
               error={scanError}
+              cooldownSeconds={cooldownSeconds}
             />
             <ScanModulesSummary />
             <ValueSection onStartDemo={handleLoadDemo} />
@@ -83,16 +160,18 @@ export default function App() {
         )}
 
         {viewState === 'scanning' && (
-          <ScanProgress targetUrl={targetUrl} />
+          <ScanProgress
+            targetUrl={targetUrl}
+            steps={scanSteps}
+            progressPercent={scanProgressPercent}
+          />
         )}
 
         {viewState === 'results' && scanResult && (
-          <>
-            <ResultsReport result={scanResult} onNewScan={handleReset} />
-            <div className="border-t border-[#183925] bg-[#08170e]">
-              <ScanModulesSummary />
-            </div>
-          </>
+          <ResultsReport
+            result={scanResult}
+            onNewScan={handleReset}
+          />
         )}
       </main>
 
@@ -108,8 +187,6 @@ export default function App() {
             </button>
             <span>•</span>
             <span>Conformidade LGPD Brasil</span>
-            <span>•</span>
-            <span>Varredura Cortês</span>
           </div>
         </div>
       </footer>

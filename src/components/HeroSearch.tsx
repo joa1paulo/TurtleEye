@@ -6,19 +6,34 @@ interface HeroSearchProps {
   onLoadDemo: () => void;
   isScanning: boolean;
   error?: string | null;
+  cooldownSeconds?: number;
 }
 
 export const HeroSearch: React.FC<HeroSearchProps> = ({
   onStartScan,
   onLoadDemo,
   isScanning,
-  error
+  error,
+  cooldownSeconds = 0
 }) => {
   const [inputUrl, setInputUrl] = useState('');
+  const [remainingCooldown, setRemainingCooldown] = useState(cooldownSeconds);
+
+  React.useEffect(() => {
+    setRemainingCooldown(cooldownSeconds);
+  }, [cooldownSeconds]);
+
+  React.useEffect(() => {
+    if (remainingCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setRemainingCooldown((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [remainingCooldown]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputUrl.trim()) return;
+    if (!inputUrl.trim() || remainingCooldown > 0) return;
     onStartScan(inputUrl.trim());
   };
 
@@ -58,10 +73,10 @@ export const HeroSearch: React.FC<HeroSearchProps> = ({
             <button
               type="submit"
               id="hero-scan-submit-btn"
-              disabled={isScanning || !inputUrl.trim()}
+              disabled={isScanning || !inputUrl.trim() || remainingCooldown > 0}
               className="px-8 py-4 bg-[#dcae4d] hover:bg-[#ebbd5c] text-[#0c1f14] font-mono-code font-bold text-xs sm:text-sm uppercase tracking-widest transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center space-x-2 shrink-0 cursor-pointer"
             >
-              <span>ANALISAR</span>
+              <span>{remainingCooldown > 0 ? `AGUARDE (${remainingCooldown}s)` : 'ANALISAR'}</span>
             </button>
           </div>
         </form>
@@ -77,7 +92,7 @@ export const HeroSearch: React.FC<HeroSearchProps> = ({
         <div className="mt-4 font-mono-code text-[11px] sm:text-xs text-[#6a8775] tracking-widest uppercase flex flex-wrap items-center justify-center gap-2">
           <span>GRATUITO</span>
           <span>·</span>
-          <span>SEM INSTALAÇÃO</span>
+          <span className="text-[#a0b5a6]">PROTEÇÃO ANTI-BOT ATIVA</span>
           <span>·</span>
           <span>RESULTADO EM SEGUNDOS</span>
         </div>

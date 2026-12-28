@@ -99,23 +99,89 @@ async function isSsrfSafeUrl(parsedUrl: URL): Promise<{ safe: boolean; reason?: 
   return { safe: true };
 }
 
-// Simple memory rate limiter per IP: max 20 requests per 15 minutes window
-const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
-const RATE_LIMIT_MAX = 20;
-const RATE_LIMIT_WINDOW = 15 * 60 * 1000;
+// Advanced Anti-Bot & Rate Limiter Shield per IP
+interface RateLimitRecord {
+  count: number;
+  resetTime: number;
+  lastScanTime: number;
+}
 
-function checkRateLimit(ip: string): boolean {
+const rateLimitMap = new Map<string, RateLimitRecord>();
+const RATE_LIMIT_MAX = 10; // Max 10 scans
+const RATE_LIMIT_WINDOW = 10 * 60 * 1000; // per 10 minutes
+const BURST_COOLDOWN_MS = 10 * 1000; // 10 seconds between consecutive scans
+
+// Signatures of known aggressive automated scanning bots
+const SUSPICIOUS_BOT_PATTERNS = [
+  /sqlmap/i,
+  /nikto/i,
+  /masscan/i,
+  /dirbuster/i,
+  /gobuster/i,
+  /wpscan/i,
+  /acunetix/i,
+  /nessus/i,
+  /zgrab/i,
+  /project-discovery/i,
+  /nuclei/i
+];
+
+function checkAntiBotAndRateLimit(
+  ip: string,
+  userAgent?: string
+): { allowed: boolean; reason?: string; retryAfter?: number; isCooldown?: boolean } {
+  // 1. Signature bot filter
+  if (userAgent) {
+    for (const pattern of SUSPICIOUS_BOT_PATTERNS) {
+      if (pattern.test(userAgent)) {
+        return {
+          allowed: false,
+          reason: 'Acesso negado: Agente de automação agressivo ou scanner ofensivo identificado.',
+          retryAfter: 3600
+        };
+      }
+    }
+  }
+
   const now = Date.now();
   const entry = rateLimitMap.get(ip);
+
+  // First time or expired window
   if (!entry || now > entry.resetTime) {
-    rateLimitMap.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW });
-    return true;
+    rateLimitMap.set(ip, {
+      count: 1,
+      resetTime: now + RATE_LIMIT_WINDOW,
+      lastScanTime: now
+    });
+    return { allowed: true };
   }
+
+  // 2. Burst cooldown protection (minimum 10 seconds between requests)
+  const timeSinceLast = now - entry.lastScanTime;
+  if (timeSinceLast < BURST_COOLDOWN_MS) {
+    const remainingSeconds = Math.ceil((BURST_COOLDOWN_MS - timeSinceLast) / 1000);
+    return {
+      allowed: false,
+      reason: `Proteção Anti-Bot ativa: Aguarde ${remainingSeconds}s antes de iniciar uma nova varredura.`,
+      retryAfter: remainingSeconds,
+      isCooldown: true
+    };
+  }
+
+  // 3. Sliding window limit (max 10 requests per 10 minutes)
   if (entry.count >= RATE_LIMIT_MAX) {
-    return false;
+    const remainingSeconds = Math.ceil((entry.resetTime - now) / 1000);
+    return {
+      allowed: false,
+      reason: `Limite de varreduras atingido (${RATE_LIMIT_MAX} varreduras/10min). Aguarde ${Math.ceil(remainingSeconds / 60)} minuto(s) antes de tentar novamente.`,
+      retryAfter: remainingSeconds,
+      isCooldown: false
+    };
   }
+
   entry.count += 1;
-  return true;
+  entry.lastScanTime = now;
+  return { allowed: true };
 }
 
 // Validation helpers for high-precision triaging
@@ -377,20 +443,40 @@ async function fetchWithTimeout(
   return { ok: false, status: 0, text: '', contentType: '', headers: {} };
 }
 
-app.post('/api/scan', async (req: Request, res: Response) => {
+type ProgressEmitter = (event: {
+  stepId: string;
+  status: 'in_progress' | 'completed' | 'error';
+  message?: string;
+  progress: number;
+}) => void;
+
+async function validateScanRequest(req: Request, res: Response): Promise<{ parsedUrl: URL } | null> {
   const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-  if (!checkRateLimit(clientIp)) {
-    return res.status(429).json({ error: 'Limite de requisições excedido. Aguarde alguns minutos.' });
+  const userAgent = req.headers['user-agent'] as string | undefined;
+  const rateLimitResult = checkAntiBotAndRateLimit(clientIp, userAgent);
+
+  if (!rateLimitResult.allowed) {
+    if (rateLimitResult.retryAfter) {
+      res.setHeader('Retry-After', String(rateLimitResult.retryAfter));
+    }
+    res.status(429).json({
+      error: rateLimitResult.reason,
+      retryAfter: rateLimitResult.retryAfter || 10,
+      isCooldown: Boolean(rateLimitResult.isCooldown)
+    });
+    return null;
   }
 
   let targetUrlInput = req.body.url || req.body.target_url;
   if (!targetUrlInput || typeof targetUrlInput !== 'string') {
-    return res.status(400).json({ error: 'URL é obrigatória' });
+    res.status(400).json({ error: 'URL é obrigatória' });
+    return null;
   }
 
   targetUrlInput = targetUrlInput.trim();
   if (targetUrlInput.length > 500) {
-    return res.status(400).json({ error: 'URL excede o tamanho máximo permitido.' });
+    res.status(400).json({ error: 'URL excede o tamanho máximo permitido.' });
+    return null;
   }
 
   // Ensure protocol
@@ -402,442 +488,608 @@ app.post('/api/scan', async (req: Request, res: Response) => {
   try {
     parsedUrl = new URL(targetUrlInput);
   } catch {
-    return res.status(400).json({ error: 'URL inválida' });
+    res.status(400).json({ error: 'URL inválida' });
+    return null;
   }
 
   // SSRF Validation
   const ssrfCheck = await isSsrfSafeUrl(parsedUrl);
   if (!ssrfCheck.safe) {
-    return res.status(400).json({ error: ssrfCheck.reason });
+    res.status(400).json({ error: ssrfCheck.reason });
+    return null;
   }
 
+  return { parsedUrl };
+}
+
+async function runScanPipeline(parsedUrl: URL, onProgress?: ProgressEmitter) {
+  const emit = onProgress || (() => {});
   const startTime = Date.now();
 
+  // Step 1: Connect & Download main HTML
+  emit({
+    stepId: 'connect',
+    status: 'in_progress',
+    message: `Conectando a ${parsedUrl.hostname}...`,
+    progress: 8
+  });
+
+  const htmlRes = await fetchWithTimeout(parsedUrl.toString());
+  if (htmlRes.status === 0) {
+    emit({
+      stepId: 'connect',
+      status: 'error',
+      message: 'Falha ao conectar ao domínio informado.',
+      progress: 8
+    });
+    throw new Error('Não foi possível conectar ao domínio informado. Verifique se o site está online.');
+  }
+
+  const htmlContent = htmlRes.text;
+  const $ = cheerio.load(htmlContent);
+  const pageTitle = $('title').text().trim() || parsedUrl.hostname;
+
+  emit({
+    stepId: 'connect',
+    status: 'completed',
+    message: `HTTP ${htmlRes.status} · ${(htmlContent.length / 1024).toFixed(1)} KB baixados`,
+    progress: 16
+  });
+
+  // Step 2: Extract & download JS files
+  const jsUrls: string[] = [];
+  $('script[src]').each((_, el) => {
+    const src = $(el).attr('src');
+    if (src) {
+      try {
+        const absoluteJsUrl = new URL(src, parsedUrl.toString()).toString();
+        if (!jsUrls.includes(absoluteJsUrl)) {
+          jsUrls.push(absoluteJsUrl);
+        }
+      } catch {
+        // ignore malformed URLs
+      }
+    }
+  });
+
+  const jsScriptsToFetch = jsUrls.slice(0, 5);
+  emit({
+    stepId: 'js',
+    status: 'in_progress',
+    message: jsScriptsToFetch.length > 0
+      ? `Baixando ${jsScriptsToFetch.length} de ${jsUrls.length} script(s) JS...`
+      : 'Nenhum script externo listado; analisando scripts inline...',
+    progress: 22
+  });
+
+  const jsContents: { url: string; content: string }[] = [];
+  await Promise.all(
+    jsScriptsToFetch.map(async (jsUrl) => {
+      const resJs = await fetchWithTimeout(jsUrl, 4000);
+      if (resJs.ok && resJs.text) {
+        jsContents.push({ url: jsUrl, content: resJs.text });
+      }
+    })
+  );
+
+  emit({
+    stepId: 'js',
+    status: 'completed',
+    message: `${jsContents.length} pacote(s) JS baixado(s) para inspeção`,
+    progress: 30
+  });
+
+  // Step 3: PII & LGPD Scan
+  emit({
+    stepId: 'pii',
+    status: 'in_progress',
+    message: 'Validando CPFs (Módulo 11), telefones e e-mails...',
+    progress: 36
+  });
+
+  const piiItems: any[] = [];
+  const secretItems: any[] = [];
+
+  function analyzeTextForPii(text: string, locationName: string, sourceType: 'HTML' | 'JavaScript') {
+    const cpfMatches = text.match(CPF_REGEX) || [];
+    const uniqueCpfs = Array.from(new Set(cpfMatches));
+    uniqueCpfs.forEach((cpf) => {
+      if (isValidCpf(cpf)) {
+        piiItems.push({
+          type: 'CPF',
+          match: cpf,
+          masked: maskCpf(cpf),
+          location: locationName,
+          sourceType
+        });
+      }
+    });
+
+    const phoneMatches = text.match(PHONE_REGEX) || [];
+    const uniquePhones = Array.from(new Set(phoneMatches));
+    uniquePhones.forEach((phone) => {
+      if (isValidBrazilianPhone(phone) && !isInstitutionalPublicContact(phone, 'Telefone')) {
+        piiItems.push({
+          type: 'Telefone',
+          match: phone,
+          masked: maskPhone(phone),
+          location: locationName,
+          sourceType
+        });
+      }
+    });
+
+    const emailMatches = text.match(EMAIL_REGEX) || [];
+    const uniqueEmails = Array.from(new Set(emailMatches));
+    uniqueEmails.forEach((email) => {
+      if (
+        !email.endsWith('.png') &&
+        !email.endsWith('.jpg') &&
+        !email.endsWith('.svg') &&
+        !email.endsWith('.js') &&
+        !isInstitutionalPublicContact(email, 'E-mail')
+      ) {
+        piiItems.push({
+          type: 'E-mail',
+          match: email,
+          masked: maskEmail(email),
+          location: locationName,
+          sourceType
+        });
+      }
+    });
+  }
+
+  function analyzeTextForSecrets(text: string, locationName: string) {
+    SECRET_PATTERNS.forEach((pattern) => {
+      const matches = text.match(pattern.regex) || [];
+      const unique = Array.from(new Set(matches));
+      unique.forEach((matchKey) => {
+        secretItems.push({
+          service: pattern.service,
+          matchedKey: matchKey,
+          maskedKey: maskSecretKey(matchKey),
+          location: locationName,
+          risk: 'Crítico',
+          recommendation: pattern.recommendation
+        });
+      });
+    });
+  }
+
+  analyzeTextForPii(htmlContent, 'HTML Principal (' + parsedUrl.pathname + ')', 'HTML');
+  jsContents.forEach((js) => {
+    const jsFileName = js.url.split('/').pop() || 'script.js';
+    analyzeTextForPii(js.content, `Arquivo JS (${jsFileName})`, 'JavaScript');
+  });
+
+  emit({
+    stepId: 'pii',
+    status: 'completed',
+    message: `${piiItems.length} dado(s) pessoal(is) identificado(s)`,
+    progress: 44
+  });
+
+  // Step 4: Hardcoded Secrets Scan
+  emit({
+    stepId: 'secrets',
+    status: 'in_progress',
+    message: 'Buscando assinaturas Stripe, AWS, Google Cloud e Firebase...',
+    progress: 48
+  });
+
+  analyzeTextForSecrets(htmlContent, 'HTML Principal (' + parsedUrl.pathname + ')');
+  jsContents.forEach((js) => {
+    const jsFileName = js.url.split('/').pop() || 'script.js';
+    analyzeTextForSecrets(js.content, `Arquivo JS (${jsFileName})`);
+  });
+
+  emit({
+    stepId: 'secrets',
+    status: 'completed',
+    message: `${secretItems.length} chave(s) exposta(s) detectada(s)`,
+    progress: 56
+  });
+
+  // Step 5: PILAR 3 Content Leak Testing
+  emit({
+    stepId: 'files',
+    status: 'in_progress',
+    message: `Testando ${CRITICAL_FILES_LIST.length} caminhos sensíveis (.env, backup.sql, etc.)...`,
+    progress: 60
+  });
+
+  const contentLeakResults: any[] = [];
+  const origin = parsedUrl.origin;
+
+  await Promise.all(
+    CRITICAL_FILES_LIST.map(async (fileObj) => {
+      const testUrl = `${origin}/${fileObj.path}`;
+      const testRes = await fetchWithTimeout(testUrl, 3500);
+
+      let isAccessible = testRes.status === 200;
+      if (isAccessible && fileObj.path !== 'robots.txt' && fileObj.path !== 'sitemap.xml') {
+        const lowerText = testRes.text.trim().toLowerCase();
+        if (lowerText.startsWith('<!doctype html') || lowerText.startsWith('<html')) {
+          isAccessible = false;
+        }
+      }
+
+      contentLeakResults.push({
+        path: fileObj.path,
+        url: testUrl,
+        status: testRes.status,
+        accessible: isAccessible,
+        type: fileObj.type,
+        riskLevel: fileObj.risk
+      });
+    })
+  );
+
+  const accessibleLeaks = contentLeakResults.filter((f) => f.accessible);
+  emit({
+    stepId: 'files',
+    status: 'completed',
+    message: `${CRITICAL_FILES_LIST.length} caminhos testados · ${accessibleLeaks.length} acessível(is)`,
+    progress: 72
+  });
+
+  // Step 6: GitLeaks & RLS Check
+  emit({
+    stepId: 'gitleaks_rls',
+    status: 'in_progress',
+    message: 'Inspecionando /.git/HEAD e endpoints BaaS (Supabase/Firebase)...',
+    progress: 76
+  });
+
+  const gitHeadRes = await fetchWithTimeout(`${origin}/.git/HEAD`, 3000);
+  const isGitExposed = gitHeadRes.status === 200 && gitHeadRes.text.includes('ref: refs/');
+  const gitLeaks = {
+    status: (isGitExposed ? 'Critico' : 'Seguro') as 'Critico' | 'Seguro' | 'Alerta',
+    exposedFiles: isGitExposed ? ['.git/HEAD', '.git/config', '.git/index'] : [],
+    details: isGitExposed
+      ? 'Repositório Git público acessível (.git/). Atacantes podem clonar o código-fonte original completo e reconstruir commits históricos contendo segredos.'
+      : 'Pasta do repositório .git/ está protegida ou não exposta publicamente no servidor web.',
+    recommendation: isGitExposed
+      ? 'Bloqueie o diretório .git/ no servidor web (Nginx/Apache/Cloudflare): location ~ /\\.git { deny all; }.'
+      : 'Mantenha as regras de bloqueio de pastas ocultas ativas.'
+  };
+
+  const allJsCode = jsContents.map((j) => j.content).join('\n') + '\n' + htmlContent;
+
+  const hasBaaSReferences = /supabase\.co|firebaseio\.com|nhost\.run|hasura|graphql|\/rest\/v1\//i.test(allJsCode);
+  const hasExplicitAuthCheck = /auth\.uid\(\)|auth\.currentUser|bearer\s+[a-z0-9-_.]+/i.test(allJsCode);
+  const isRlsAlert = hasBaaSReferences && !hasExplicitAuthCheck;
+  const rlsCheck = {
+    status: (isRlsAlert ? 'Alerta' : 'Seguro') as 'Critico' | 'Seguro' | 'Alerta',
+    detectedEndpoints: hasBaaSReferences
+      ? Array.from(new Set(allJsCode.match(/(?:https?:\/\/[^\s"'`]+supabase\.co|firebaseio\.com|\/rest\/v1\/[a-zA-Z0-9_-]+)/gi) || [])).slice(0, 3)
+      : [],
+    details: isRlsAlert
+      ? 'Encontradas referências a BaaS/Database no bundle JS sem padrões claros de validação de token ou políticas RLS ativas no cliente. Se o RLS estiver desativado no banco, tabelas inteiras ficam expostas para leitura/escrita.'
+      : 'Não foram detectadas falhas evidentes de exposição de tabelas BaaS sem autenticação no cliente.',
+    recommendation: 'Assegure-se de habilitar Row Level Security (RLS) em TODAS as tabelas do banco de dados (Supabase/Firebase/PostgreSQL).'
+  };
+
+  emit({
+    stepId: 'gitleaks_rls',
+    status: 'completed',
+    message: `GitLeaks: ${gitLeaks.status} · RLS: ${rlsCheck.status}`,
+    progress: 84
+  });
+
+  // Step 7: DOM-XSS, Unauth Fetch & Frontend Validation
+  emit({
+    stepId: 'dom_api',
+    status: 'in_progress',
+    message: 'Verificando DOM-XSS (.innerHTML), Fetch sem Auth e formulários...',
+    progress: 86
+  });
+
+  const htmlInjMatches = Array.from(new Set(allJsCode.match(/dangerouslySetInnerHTML|\.innerHTML\s*=|\$\([^)]+\)\.html\(/g) || []));
+  const isSanitizationWarning = htmlInjMatches.length > 0;
+  const inputSanitization = {
+    status: (isSanitizationWarning ? 'Alto' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
+    vulnerabilitiesFound: htmlInjMatches.map((m) => `Atribuição direta de HTML no DOM: ${m}`),
+    details: isSanitizationWarning
+      ? `Identificados ${htmlInjMatches.length} pontos de injeção direta de HTML no DOM sem sanitização explícita (HTML Injection / DOM XSS).`
+      : 'Não foram encontrados padrões de atribuição insegura via innerHTML no código-fonte.',
+    recommendation: 'Utilize sanitização com DOMPurify antes de injetar HTML dinâmico ou prefira interpolação nativa segura ({text}).'
+  };
+
+  const fetchWithoutAuth = Array.from(new Set(allJsCode.match(/fetch\s*\(\s*["'`]\/api\/[a-zA-Z0-9_\/-]+["'`]\s*,\s*\{\s*(?!.*Authorization)/gi) || [])).slice(0, 4);
+  const isUnauthFetchWarning = fetchWithoutAuth.length > 0;
+  const unauthFetch = {
+    status: (isUnauthFetchWarning ? 'Alto' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
+    endpoints: fetchWithoutAuth.map((f) => f.replace(/[\n\r\s]+/g, ' ')),
+    details: isUnauthFetchWarning
+      ? 'Identificados chamadas fetch() para rotas de API sem a passagem visível de cabeçalhos de Autorização (Authorization: Bearer).'
+      : 'As chamadas de API inspecionadas não apresentaram padronização de requisições anônimas vulneráveis.',
+    recommendation: 'Garanta que endpoints sensíveis do backend exijam verificação de Sessão/JWT antes de retornar dados.'
+  };
+
+  const hasOnlyFrontendValidation = /<form[^>]*>|pattern=["'][^"']+["']|required|maxLength/i.test(htmlContent) && !/zod|yup|valibot|express-validator/i.test(allJsCode);
+  const frontendValidation = {
+    status: (hasOnlyFrontendValidation ? 'Alerta' : 'Seguro') as 'Medio' | 'Seguro' | 'Alerta',
+    findings: hasOnlyFrontendValidation
+      ? ['Formulário com validações de atributo HTML (required/pattern) sem indicação de esquema de schema-validation compartilhado no backend']
+      : [],
+    details: hasOnlyFrontendValidation
+      ? 'Identificados formulários que dependem de atributos HTML no navegador. Um atacante pode burlar essas restrições via cURL/Postman.'
+      : 'As regras de entrada parecem estruturadas de forma consistente.',
+    recommendation: 'Toda validação de input de formulário DEVE ser duplicada e estritamente aplicada no servidor (Backend/API).'
+  };
+
+  emit({
+    stepId: 'dom_api',
+    status: 'completed',
+    message: `XSS: ${htmlInjMatches.length} ponto(s) · Fetch: ${fetchWithoutAuth.length} rota(s)`,
+    progress: 92
+  });
+
+  // Step 8: Browser Hardening (CSP, SRI, Iframes, Headers & COOP)
+  emit({
+    stepId: 'browser_hardening',
+    status: 'in_progress',
+    message: 'Auditando CSP, integridade SRI, sandboxing de iframes e headers HTTP...',
+    progress: 94
+  });
+
+  const cspHeader = htmlRes.headers['content-security-policy'] || htmlRes.headers['content-security-policy-report-only'];
+  const cspMetaTag = $('meta[http-equiv="content-security-policy" i]').attr('content');
+  const activeCsp = cspHeader || cspMetaTag;
+  const hasCsp = Boolean(activeCsp);
+  const cspCheck = {
+    status: (hasCsp ? 'Seguro' : 'Alto') as 'Critico' | 'Alto' | 'Seguro' | 'Alerta',
+    hasCsp,
+    cspDirectives: activeCsp ? activeCsp.slice(0, 150) + (activeCsp.length > 150 ? '...' : '') : undefined,
+    details: hasCsp
+      ? `Política CSP ativa detectada (${cspHeader ? 'via cabeçalho HTTP' : 'via tag <meta>'}).`
+      : 'A aplicação não possui Content Security Policy (CSP) ativa nos cabeçalhos HTTP nem em tag <meta>. Sem CSP, o navegador fica desprotegido contra injeções de scripts e XSS.',
+    recommendation: 'Configure um cabeçalho Content-Security-Policy restritivo (ex: default-src \'self\'; script-src \'self\' \'nonce-...\').'
+  };
+
+  const missingIntegrityAssets: string[] = [];
+  $('script[src], link[rel="stylesheet"]').each((_, el) => {
+    const src = $(el).attr('src') || $(el).attr('href');
+    const integrity = $(el).attr('integrity');
+    if (src && (src.startsWith('http://') || src.startsWith('https://'))) {
+      try {
+        const assetUrl = new URL(src, parsedUrl.toString());
+        if (assetUrl.hostname !== parsedUrl.hostname && !integrity) {
+          missingIntegrityAssets.push(assetUrl.toString());
+        }
+      } catch {}
+    }
+  });
+  const uniqueMissingIntegrity = Array.from(new Set(missingIntegrityAssets)).slice(0, 4);
+  const hasSriIssues = uniqueMissingIntegrity.length > 0;
+  const sriCheck = {
+    status: (hasSriIssues ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
+    missingIntegrityAssets: uniqueMissingIntegrity,
+    details: hasSriIssues
+      ? `Identificados ${uniqueMissingIntegrity.length} recursos de CDNs/domínios externos sem o atributo Subresource Integrity (integrity="sha384-..."). Se a CDN for comprometida, scripts maliciosos serão executados no navegador.`
+      : 'Todos os scripts/estilos de terceiros possuem verificações de integridade SRI ou são locais.',
+    recommendation: 'Adicione o atributo integrity="sha384-..." e crossorigin="anonymous" em todas as tags <script> e <link> de terceiros.'
+  };
+
+  const unprotectedIframes: string[] = [];
+  $('iframe').each((_, el) => {
+    const sandbox = $(el).attr('sandbox');
+    const src = $(el).attr('src') || 'iframe inline/dinâmico';
+    if (sandbox === undefined) {
+      unprotectedIframes.push(`<iframe> src="${src}" sem atributo sandbox`);
+    }
+  });
+  const uniqueUnprotectedIframes = Array.from(new Set(unprotectedIframes)).slice(0, 3);
+  const hasIframeIssues = uniqueUnprotectedIframes.length > 0;
+  const iframeSandboxCheck = {
+    status: (hasIframeIssues ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
+    unprotectedIframes: uniqueUnprotectedIframes,
+    details: hasIframeIssues
+      ? `Identificados ${uniqueUnprotectedIframes.length} elementos <iframe> sem o atributo sandbox. Sem o sandbox, o conteúdo do iframe pode executar scripts arbitrários no contexto da sua aplicação.`
+      : 'Nenhum <iframe> desprotegido foi encontrado no documento HTML.',
+    recommendation: 'Aplique o atributo sandbox="allow-scripts allow-same-origin" em todos os elementos <iframe> para restringir permissões.'
+  };
+
+  const missingHeaders: string[] = [];
+  const presentHeaders: string[] = [];
+
+  if (htmlRes.headers['strict-transport-security']) {
+    presentHeaders.push('Strict-Transport-Security (HSTS)');
+  } else {
+    missingHeaders.push('Strict-Transport-Security (HSTS)');
+  }
+
+  if (htmlRes.headers['x-frame-options'] || (cspHeader && cspHeader.includes('frame-ancestors'))) {
+    presentHeaders.push('X-Frame-Options / frame-ancestors');
+  } else {
+    missingHeaders.push('X-Frame-Options / frame-ancestors (Proteção Clickjacking)');
+  }
+
+  if (htmlRes.headers['x-content-type-options']) {
+    presentHeaders.push('X-Content-Type-Options (nosniff)');
+  } else {
+    missingHeaders.push('X-Content-Type-Options (nosniff)');
+  }
+
+  if (htmlRes.headers['referrer-policy']) {
+    presentHeaders.push('Referrer-Policy');
+  } else {
+    missingHeaders.push('Referrer-Policy');
+  }
+
+  if (htmlRes.headers['cross-origin-opener-policy']) {
+    presentHeaders.push('Cross-Origin-Opener-Policy (COOP)');
+  } else {
+    missingHeaders.push('Cross-Origin-Opener-Policy (COOP)');
+  }
+
+  const hasHeaderIssues = missingHeaders.length >= 2;
+  const securityHeadersCheck = {
+    status: (hasHeaderIssues ? 'Alto' : missingHeaders.length > 0 ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
+    missingHeaders,
+    presentHeaders,
+    details: missingHeaders.length > 0
+      ? `Ausência de ${missingHeaders.length} cabeçalhos modernos de segurança HTTP recomendados para navegadores.`
+      : 'Todos os principais cabeçalhos de segurança HTTP modernos foram detectados.',
+    recommendation: 'Adicione os cabeçalhos HSTS, X-Frame-Options, X-Content-Type-Options e Referrer-Policy na configuração do servidor ou CDN.'
+  };
+
+  emit({
+    stepId: 'browser_hardening',
+    status: 'completed',
+    message: `CSP: ${hasCsp ? 'Ativa' : 'Ausente'} · ${presentHeaders.length}/5 headers presentes`,
+    progress: 97
+  });
+
+  // Step 9: Compile final report
+  emit({
+    stepId: 'report',
+    status: 'in_progress',
+    message: 'Calculando índice de risco LGPD e consolidando laudo...',
+    progress: 99
+  });
+
+  const advancedAudit = {
+    gitLeaks,
+    rlsCheck,
+    inputSanitization,
+    unauthFetch,
+    frontendValidation,
+    cspCheck,
+    sriCheck,
+    iframeSandboxCheck,
+    securityHeadersCheck
+  };
+
+  const criticalCount = secretItems.length + accessibleLeaks.filter((f) => f.riskLevel === 'Crítico').length;
+  const warningCount = piiItems.length + accessibleLeaks.filter((f) => f.riskLevel === 'Alto' || f.riskLevel === 'Médio').length;
+  const alertCount = accessibleLeaks.filter((f) => f.riskLevel === 'Alerta').length;
+  const secureCount = contentLeakResults.filter((f) => !f.accessible).length;
+
+  let score = 100;
+  score -= criticalCount * 25;
+  score -= warningCount * 10;
+  score -= alertCount * 2;
+  if (score < 0) score = 0;
+
+  const durationMs = Date.now() - startTime;
+
+  const scanResult = {
+    status: 'success',
+    target: parsedUrl.toString(),
+    scan_duration_ms: durationMs,
+    targetUrl: parsedUrl.toString(),
+    scannedAt: new Date().toISOString(),
+    durationMs,
+    score,
+    summary: {
+      criticalCount,
+      warningCount,
+      secureCount
+    },
+    piiLeaks: {
+      totalCount: piiItems.length,
+      items: piiItems,
+      summaryByType: {
+        cpf: piiItems.filter((i) => i.type === 'CPF').length,
+        phone: piiItems.filter((i) => i.type === 'Telefone').length,
+        email: piiItems.filter((i) => i.type === 'E-mail').length
+      }
+    },
+    secretsLeaks: {
+      totalCount: secretItems.length,
+      items: secretItems
+    },
+    contentLeaks: {
+      totalTested: contentLeakResults.length,
+      accessibleCount: accessibleLeaks.length,
+      items: contentLeakResults
+    },
+    results: {
+      pii_leaks: piiItems.map((item) => ({
+        type: item.type,
+        count: 1,
+        sample: item.masked,
+        location: item.location
+      })),
+      hardcoded_secrets: secretItems.map((item) => ({
+        service: item.service,
+        risk: item.risk,
+        key_preview: item.maskedKey
+      })),
+      exposed_files: contentLeakResults.filter((f) => f.accessible).map((item) => ({
+        file: `/${item.path}`,
+        status: `${item.status} OK`,
+        risk: item.riskLevel
+      }))
+    },
+    advancedAudit,
+    meta: {
+      pageTitle,
+      jsFilesAnalyzed: jsContents.length,
+      contentLengthBytes: htmlContent.length
+    }
+  };
+
+  emit({
+    stepId: 'report',
+    status: 'completed',
+    message: `Relatório concluído em ${durationMs}ms · Score ${score}/100`,
+    progress: 100
+  });
+
+  return scanResult;
+}
+
+app.post('/api/scan', async (req: Request, res: Response) => {
+  const validated = await validateScanRequest(req, res);
+  if (!validated) return;
+
   try {
-    // 1. Download main HTML
-    const htmlRes = await fetchWithTimeout(parsedUrl.toString());
-    if (htmlRes.status === 0) {
-      return res.status(400).json({ error: 'Não foi possível conectar ao domínio informado. Verifique se o site está online.' });
-    }
-
-    const htmlContent = htmlRes.text;
-    const $ = cheerio.load(htmlContent);
-    const pageTitle = $('title').text().trim() || parsedUrl.hostname;
-
-    // Extract JS files
-    const jsUrls: string[] = [];
-    $('script[src]').each((_, el) => {
-      const src = $(el).attr('src');
-      if (src) {
-        try {
-          const absoluteJsUrl = new URL(src, parsedUrl.toString()).toString();
-          if (!jsUrls.includes(absoluteJsUrl)) {
-            jsUrls.push(absoluteJsUrl);
-          }
-        } catch {
-          // ignore malformed URLs
-        }
-      }
-    });
-
-    // Limit JS fetches to max 5 scripts to maintain speed
-    const jsScriptsToFetch = jsUrls.slice(0, 5);
-    const jsContents: { url: string; content: string }[] = [];
-
-    await Promise.all(
-      jsScriptsToFetch.map(async (jsUrl) => {
-        const resJs = await fetchWithTimeout(jsUrl, 4000);
-        if (resJs.ok && resJs.text) {
-          jsContents.push({ url: jsUrl, content: resJs.text });
-        }
-      })
-    );
-
-    // PILLARS ANALYSIS
-    const piiItems: any[] = [];
-    const secretItems: any[] = [];
-
-    // Helper to scan text for PII
-    function analyzeTextForPii(text: string, locationName: string, sourceType: 'HTML' | 'JavaScript') {
-      // CPFs
-      const cpfMatches = text.match(CPF_REGEX) || [];
-      const uniqueCpfs = Array.from(new Set(cpfMatches));
-      uniqueCpfs.forEach((cpf) => {
-        // Strict Modulo 11 CPF validation to eliminate false positives
-        if (isValidCpf(cpf)) {
-          piiItems.push({
-            type: 'CPF',
-            match: cpf,
-            masked: maskCpf(cpf),
-            location: locationName,
-            sourceType
-          });
-        }
-      });
-
-      // Phone
-      const phoneMatches = text.match(PHONE_REGEX) || [];
-      const uniquePhones = Array.from(new Set(phoneMatches));
-      uniquePhones.forEach((phone) => {
-        // Strict DDD & Brazilian phone format triaging, excluding public SAC numbers (0800, 4004, etc.)
-        if (isValidBrazilianPhone(phone) && !isInstitutionalPublicContact(phone, 'Telefone')) {
-          piiItems.push({
-            type: 'Telefone',
-            match: phone,
-            masked: maskPhone(phone),
-            location: locationName,
-            sourceType
-          });
-        }
-      });
-
-      // Email
-      const emailMatches = text.match(EMAIL_REGEX) || [];
-      const uniqueEmails = Array.from(new Set(emailMatches));
-      uniqueEmails.forEach((email) => {
-        // Filter common dummy extensions and institutional SAC/Support emails (sac@, suporte@, etc.)
-        if (
-          !email.endsWith('.png') &&
-          !email.endsWith('.jpg') &&
-          !email.endsWith('.svg') &&
-          !email.endsWith('.js') &&
-          !isInstitutionalPublicContact(email, 'E-mail')
-        ) {
-          piiItems.push({
-            type: 'E-mail',
-            match: email,
-            masked: maskEmail(email),
-            location: locationName,
-            sourceType
-          });
-        }
-      });
-    }
-
-    // Helper to scan text for Secrets
-    function analyzeTextForSecrets(text: string, locationName: string) {
-      SECRET_PATTERNS.forEach((pattern) => {
-        const matches = text.match(pattern.regex) || [];
-        const unique = Array.from(new Set(matches));
-        unique.forEach((matchKey) => {
-          secretItems.push({
-            service: pattern.service,
-            matchedKey: matchKey,
-            maskedKey: maskSecretKey(matchKey),
-            location: locationName,
-            risk: 'Crítico',
-            recommendation: pattern.recommendation
-          });
-        });
-      });
-    }
-
-    // Scan HTML
-    analyzeTextForPii(htmlContent, 'HTML Principal (' + parsedUrl.pathname + ')', 'HTML');
-    analyzeTextForSecrets(htmlContent, 'HTML Principal (' + parsedUrl.pathname + ')');
-
-    // Scan JS scripts
-    jsContents.forEach((js) => {
-      const jsFileName = js.url.split('/').pop() || 'script.js';
-      analyzeTextForPii(js.content, `Arquivo JS (${jsFileName})`, 'JavaScript');
-      analyzeTextForSecrets(js.content, `Arquivo JS (${jsFileName})`);
-    });
-
-    // PILAR 3: Content Leak Testing
-    const contentLeakResults: any[] = [];
-    const origin = parsedUrl.origin;
-
-    await Promise.all(
-      CRITICAL_FILES_LIST.map(async (fileObj) => {
-        const testUrl = `${origin}/${fileObj.path}`;
-        const testRes = await fetchWithTimeout(testUrl, 3500);
-
-        // Check if 200 OK and not returning standard HTML SPA page
-        let isAccessible = testRes.status === 200;
-        if (isAccessible && fileObj.path !== 'robots.txt' && fileObj.path !== 'sitemap.xml') {
-          // If response starts with <!doctype html> or <html>, it might be a SPA fallback redirect
-          const lowerText = testRes.text.trim().toLowerCase();
-          if (lowerText.startsWith('<!doctype html') || lowerText.startsWith('<html')) {
-            isAccessible = false;
-          }
-        }
-
-        contentLeakResults.push({
-          path: fileObj.path,
-          url: testUrl,
-          status: testRes.status,
-          accessible: isAccessible,
-          type: fileObj.type,
-          riskLevel: fileObj.risk
-        });
-      })
-    );
-
-    // PILAR 4: ADVANCED SECURITY AUDIT (5 NEW VERIFICATIONS)
-    // 1. GitLeaks Check (.git/HEAD, .git/config, .git/index)
-    const gitHeadRes = await fetchWithTimeout(`${origin}/.git/HEAD`, 3000);
-    const isGitExposed = gitHeadRes.status === 200 && gitHeadRes.text.includes('ref: refs/');
-    const gitLeaks = {
-      status: (isGitExposed ? 'Critico' : 'Seguro') as 'Critico' | 'Seguro' | 'Alerta',
-      exposedFiles: isGitExposed ? ['.git/HEAD', '.git/config', '.git/index'] : [],
-      details: isGitExposed
-        ? 'Repositório Git público acessível (.git/). Atacantes podem clonar o código-fonte original completo e reconstruir commits históricos contendo segredos.'
-        : 'Pasta do repositório .git/ está protegida ou não exposta publicamente no servidor web.',
-      recommendation: isGitExposed
-        ? 'Bloqueie o diretório .git/ no servidor web (Nginx/Apache/Cloudflare): location ~ /\\.git { deny all; }.'
-        : 'Mantenha as regras de bloqueio de pastas ocultas ativas.'
-    };
-
-    // Combined JS text for client-side auditing
-    const allJsCode = jsContents.map((j) => j.content).join('\n') + '\n' + htmlContent;
-
-    // 2. RLS Check (Supabase / Firebase / Hasura / PostgREST)
-    const hasBaaSReferences = /supabase\.co|firebaseio\.com|nhost\.run|hasura|graphql|\/rest\/v1\//i.test(allJsCode);
-    const hasExplicitAuthCheck = /auth\.uid\(\)|auth\.currentUser|bearer\s+[a-z0-9-_.]+/i.test(allJsCode);
-    const isRlsAlert = hasBaaSReferences && !hasExplicitAuthCheck;
-    const rlsCheck = {
-      status: (isRlsAlert ? 'Alerta' : 'Seguro') as 'Critico' | 'Seguro' | 'Alerta',
-      detectedEndpoints: hasBaaSReferences
-        ? Array.from(new Set(allJsCode.match(/(?:https?:\/\/[^\s"'`]+supabase\.co|firebaseio\.com|\/rest\/v1\/[a-zA-Z0-9_-]+)/gi) || [])).slice(0, 3)
-        : [],
-      details: isRlsAlert
-        ? 'Encontradas referências a BaaS/Database no bundle JS sem padrões claros de validação de token ou políticas RLS ativas no cliente. Se o RLS estiver desativado no banco, tabelas inteiras ficam expostas para leitura/escrita.'
-        : 'Não foram detectadas falhas evidentes de exposição de tabelas BaaS sem autenticação no cliente.',
-      recommendation: 'Assegure-se de habilitar Row Level Security (RLS) em TODAS as tabelas do banco de dados (Supabase/Firebase/PostgreSQL).'
-    };
-
-    // 3. Input Sanitization (HTML Injection / DOM XSS)
-    const htmlInjMatches = Array.from(new Set(allJsCode.match(/dangerouslySetInnerHTML|\.innerHTML\s*=|\$\([^)]+\)\.html\(/g) || []));
-    const isSanitizationWarning = htmlInjMatches.length > 0;
-    const inputSanitization = {
-      status: (isSanitizationWarning ? 'Alto' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
-      vulnerabilitiesFound: htmlInjMatches.map((m) => `Atribuição direta de HTML no DOM: ${m}`),
-      details: isSanitizationWarning
-        ? `Identificados ${htmlInjMatches.length} pontos de injeção direta de HTML no DOM sem sanitização explícita (HTML Injection / DOM XSS).`
-        : 'Não foram encontrados padrões de atribuição insegura via innerHTML no código-fonte.',
-      recommendation: 'Utilize sanitização com DOMPurify antes de injetar HTML dinâmico ou prefira interpolação nativa segura ({text}).'
-    };
-
-    // 4. Unauth Fetch (Fetch sem cabeçalho Auth em rotas da API)
-    const fetchWithoutAuth = Array.from(new Set(allJsCode.match(/fetch\s*\(\s*["'`]\/api\/[a-zA-Z0-9_\/-]+["'`]\s*,\s*\{\s*(?!.*Authorization)/gi) || [])).slice(0, 4);
-    const isUnauthFetchWarning = fetchWithoutAuth.length > 0;
-    const unauthFetch = {
-      status: (isUnauthFetchWarning ? 'Alto' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
-      endpoints: fetchWithoutAuth.map((f) => f.replace(/[\n\r\s]+/g, ' ')),
-      details: isUnauthFetchWarning
-        ? 'Identificados chamadas fetch() para rotas de API sem a passagem visível de cabeçalhos de Autorização (Authorization: Bearer).'
-        : 'As chamadas de API inspecionadas não apresentaram padronização de requisições anônimas vulneráveis.',
-      recommendation: 'Garanta que endpoints sensíveis do backend exijam verificação de Sessão/JWT antes de retornar dados.'
-    };
-
-    // 5. Frontend Validation (Apenas validação client-side)
-    const hasOnlyFrontendValidation = /<form[^>]*>|pattern=["'][^"']+["']|required|maxLength/i.test(htmlContent) && !/zod|yup|valibot|express-validator/i.test(allJsCode);
-    const frontendValidation = {
-      status: (hasOnlyFrontendValidation ? 'Alerta' : 'Seguro') as 'Medio' | 'Seguro' | 'Alerta',
-      findings: hasOnlyFrontendValidation
-        ? ['Formulário com validações de atributo HTML (required/pattern) sem indicação de esquema de schema-validation compartilhado no backend']
-        : [],
-      details: hasOnlyFrontendValidation
-        ? 'Identificados formulários que dependem de atributos HTML no navegador. Um atacante pode burlar essas restrições via cURL/Postman.'
-        : 'As regras de entrada parecem estruturadas de forma consistente.',
-      recommendation: 'Toda validação de input de formulário DEVE ser duplicada e estritamente aplicada no servidor (Backend/API).'
-    };
-
-    // 6. CSP (Content Security Policy) Check
-    const cspHeader = htmlRes.headers['content-security-policy'] || htmlRes.headers['content-security-policy-report-only'];
-    const cspMetaTag = $('meta[http-equiv="content-security-policy" i]').attr('content');
-    const activeCsp = cspHeader || cspMetaTag;
-    const hasCsp = Boolean(activeCsp);
-    const cspCheck = {
-      status: (hasCsp ? 'Seguro' : 'Alto') as 'Critico' | 'Alto' | 'Seguro' | 'Alerta',
-      hasCsp,
-      cspDirectives: activeCsp ? activeCsp.slice(0, 150) + (activeCsp.length > 150 ? '...' : '') : undefined,
-      details: hasCsp
-        ? `Política CSP ativa detectada (${cspHeader ? 'via cabeçalho HTTP' : 'via tag <meta>'}).`
-        : 'A aplicação não possui Content Security Policy (CSP) ativa nos cabeçalhos HTTP nem em tag <meta>. Sem CSP, o navegador fica desprotegido contra injeções de scripts e XSS.',
-      recommendation: 'Configure um cabeçalho Content-Security-Policy restritivo (ex: default-src \'self\'; script-src \'self\' \'nonce-...\').'
-    };
-
-    // 7. SRI (Subresource Integrity) Check
-    const missingIntegrityAssets: string[] = [];
-    $('script[src], link[rel="stylesheet"]').each((_, el) => {
-      const src = $(el).attr('src') || $(el).attr('href');
-      const integrity = $(el).attr('integrity');
-      if (src && (src.startsWith('http://') || src.startsWith('https://'))) {
-        try {
-          const assetUrl = new URL(src, parsedUrl.toString());
-          if (assetUrl.hostname !== parsedUrl.hostname && !integrity) {
-            missingIntegrityAssets.push(assetUrl.toString());
-          }
-        } catch {}
-      }
-    });
-    const uniqueMissingIntegrity = Array.from(new Set(missingIntegrityAssets)).slice(0, 4);
-    const hasSriIssues = uniqueMissingIntegrity.length > 0;
-    const sriCheck = {
-      status: (hasSriIssues ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
-      missingIntegrityAssets: uniqueMissingIntegrity,
-      details: hasSriIssues
-        ? `Identificados ${uniqueMissingIntegrity.length} recursos de CDNs/domínios externos sem o atributo Subresource Integrity (integrity="sha384-..."). Se a CDN for comprometida, scripts maliciosos serão executados no navegador.`
-        : 'Todos os scripts/estilos de terceiros possuem verificações de integridade SRI ou são locais.',
-      recommendation: 'Adicione o atributo integrity="sha384-..." e crossorigin="anonymous" em todas as tags <script> e <link> de terceiros.'
-    };
-
-    // 8. Iframe Sandbox Check
-    const unprotectedIframes: string[] = [];
-    $('iframe').each((_, el) => {
-      const sandbox = $(el).attr('sandbox');
-      const src = $(el).attr('src') || 'iframe inline/dinâmico';
-      if (sandbox === undefined) {
-        unprotectedIframes.push(`<iframe> src="${src}" sem atributo sandbox`);
-      }
-    });
-    const uniqueUnprotectedIframes = Array.from(new Set(unprotectedIframes)).slice(0, 3);
-    const hasIframeIssues = uniqueUnprotectedIframes.length > 0;
-    const iframeSandboxCheck = {
-      status: (hasIframeIssues ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
-      unprotectedIframes: uniqueUnprotectedIframes,
-      details: hasIframeIssues
-        ? `Identificados ${uniqueUnprotectedIframes.length} elementos <iframe> sem o atributo sandbox. Sem o sandbox, o conteúdo do iframe pode executar scripts arbitrários no contexto da sua aplicação.`
-        : 'Nenhum <iframe> desprotegido foi encontrado no documento HTML.',
-      recommendation: 'Aplique o atributo sandbox="allow-scripts allow-same-origin" em todos os elementos <iframe> para restringir permissões.'
-    };
-
-    // 9. Security Headers & COOP/COEP Check
-    const missingHeaders: string[] = [];
-    const presentHeaders: string[] = [];
-
-    if (htmlRes.headers['strict-transport-security']) {
-      presentHeaders.push('Strict-Transport-Security (HSTS)');
-    } else {
-      missingHeaders.push('Strict-Transport-Security (HSTS)');
-    }
-
-    if (htmlRes.headers['x-frame-options'] || (cspHeader && cspHeader.includes('frame-ancestors'))) {
-      presentHeaders.push('X-Frame-Options / frame-ancestors');
-    } else {
-      missingHeaders.push('X-Frame-Options / frame-ancestors (Proteção Clickjacking)');
-    }
-
-    if (htmlRes.headers['x-content-type-options']) {
-      presentHeaders.push('X-Content-Type-Options (nosniff)');
-    } else {
-      missingHeaders.push('X-Content-Type-Options (nosniff)');
-    }
-
-    if (htmlRes.headers['referrer-policy']) {
-      presentHeaders.push('Referrer-Policy');
-    } else {
-      missingHeaders.push('Referrer-Policy');
-    }
-
-    if (htmlRes.headers['cross-origin-opener-policy']) {
-      presentHeaders.push('Cross-Origin-Opener-Policy (COOP)');
-    } else {
-      missingHeaders.push('Cross-Origin-Opener-Policy (COOP)');
-    }
-
-    const hasHeaderIssues = missingHeaders.length >= 2;
-    const securityHeadersCheck = {
-      status: (hasHeaderIssues ? 'Alto' : missingHeaders.length > 0 ? 'Alerta' : 'Seguro') as 'Alto' | 'Seguro' | 'Alerta',
-      missingHeaders,
-      presentHeaders,
-      details: missingHeaders.length > 0
-        ? `Ausência de ${missingHeaders.length} cabeçalhos modernos de segurança HTTP recomendados para navegadores.`
-        : 'Todos os principais cabeçalhos de segurança HTTP modernos foram detectados.',
-      recommendation: 'Adicione os cabeçalhos HSTS, X-Frame-Options, X-Content-Type-Options e Referrer-Policy na configuração do servidor ou CDN.'
-    };
-
-    const advancedAudit = {
-      gitLeaks,
-      rlsCheck,
-      inputSanitization,
-      unauthFetch,
-      frontendValidation,
-      cspCheck,
-      sriCheck,
-      iframeSandboxCheck,
-      securityHeadersCheck
-    };
-
-    // Calculate Summary Stats
-    const accessibleLeaks = contentLeakResults.filter((f) => f.accessible);
-    const criticalCount = secretItems.length + accessibleLeaks.filter((f) => f.riskLevel === 'Crítico').length;
-    const warningCount = piiItems.length + accessibleLeaks.filter((f) => f.riskLevel === 'Alto' || f.riskLevel === 'Médio').length;
-    const alertCount = accessibleLeaks.filter((f) => f.riskLevel === 'Alerta').length;
-    const secureCount = contentLeakResults.filter((f) => !f.accessible).length;
-
-    // Security Score (100 - penalties)
-    // Critical: -25 | High/Medium Warning: -10 | Public Mapping Alert (robots/sitemap): -2
-    let score = 100;
-    score -= criticalCount * 25;
-    score -= warningCount * 10;
-    score -= alertCount * 2;
-    if (score < 0) score = 0;
-
-    const durationMs = Date.now() - startTime;
-
-    const scanResult = {
-      status: 'success',
-      target: parsedUrl.toString(),
-      scan_duration_ms: durationMs,
-      targetUrl: parsedUrl.toString(),
-      scannedAt: new Date().toISOString(),
-      durationMs,
-      score,
-      summary: {
-        criticalCount,
-        warningCount,
-        secureCount
-      },
-      piiLeaks: {
-        totalCount: piiItems.length,
-        items: piiItems,
-        summaryByType: {
-          cpf: piiItems.filter((i) => i.type === 'CPF').length,
-          phone: piiItems.filter((i) => i.type === 'Telefone').length,
-          email: piiItems.filter((i) => i.type === 'E-mail').length
-        }
-      },
-      secretsLeaks: {
-        totalCount: secretItems.length,
-        items: secretItems
-      },
-      contentLeaks: {
-        totalTested: contentLeakResults.length,
-        accessibleCount: accessibleLeaks.length,
-        items: contentLeakResults
-      },
-      results: {
-        pii_leaks: piiItems.map((item) => ({
-          type: item.type,
-          count: 1,
-          sample: item.masked,
-          location: item.location
-        })),
-        hardcoded_secrets: secretItems.map((item) => ({
-          service: item.service,
-          risk: item.risk,
-          key_preview: item.maskedKey
-        })),
-        exposed_files: contentLeakResults.filter((f) => f.accessible).map((item) => ({
-          file: `/${item.path}`,
-          status: `${item.status} OK`,
-          risk: item.riskLevel
-        }))
-      },
-      advancedAudit,
-      meta: {
-        pageTitle,
-        jsFilesAnalyzed: jsContents.length,
-        contentLengthBytes: htmlContent.length
-      }
-    };
-
+    const scanResult = await runScanPipeline(validated.parsedUrl);
     return res.json(scanResult);
   } catch (err: any) {
     console.error('Erro na varredura:', err);
-    return res.status(500).json({ error: 'Ocorreu um erro ao processar o escaneamento do domínio.' });
+    const isConnectionErr = err?.message?.includes('Não foi possível conectar');
+    return res.status(isConnectionErr ? 400 : 500).json({
+      error: isConnectionErr ? err.message : 'Ocorreu um erro ao processar o escaneamento do domínio.'
+    });
+  }
+});
+
+app.post('/api/scan/stream', async (req: Request, res: Response) => {
+  const validated = await validateScanRequest(req, res);
+  if (!validated) return;
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (!res.writableEnded) {
+      res.write(JSON.stringify(payload) + '\n');
+    }
+  };
+
+  try {
+    const scanResult = await runScanPipeline(validated.parsedUrl, (progressEvent) => {
+      sendEvent({ type: 'progress', ...progressEvent });
+    });
+    sendEvent({ type: 'result', data: scanResult });
+    res.end();
+  } catch (err: any) {
+    console.error('Erro na varredura em stream:', err);
+    const isConnectionErr = err?.message?.includes('Não foi possível conectar');
+    sendEvent({
+      type: 'error',
+      error: isConnectionErr ? err.message : 'Ocorreu um erro ao processar o escaneamento do domínio.'
+    });
+    res.end();
   }
 });
 

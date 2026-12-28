@@ -7,7 +7,11 @@ interface HeaderProps {
   onOpenDisclaimer?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ onReset, isScanning, onOpenDisclaimer }) => {
+export const Header: React.FC<HeaderProps> = ({
+  onReset,
+  isScanning,
+  onOpenDisclaimer
+}) => {
   const handleDisclaimerClick = (e: React.MouseEvent) => {
     e.preventDefault();
     if (onOpenDisclaimer) {
